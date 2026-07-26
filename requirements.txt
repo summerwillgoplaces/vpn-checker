@@ -1,0 +1,15 @@
+# VPN Checker Requirements
+# This project has minimal dependencies and works with Python standard library
+# The following are optional for enhanced functionality:
+
+# For advanced IP geolocation (optional):
+# geoip2>=4.0.0
+
+# For better JSON handling and validation (optional):
+# pydantic>=2.0.0
+
+# Development dependencies:
+# pytest>=7.0.0
+# black>=22.0.0
+# pylint>=2.0.0
+# mypy>=0.950
