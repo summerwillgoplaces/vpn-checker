@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Marketplace Extension Security Checker - Scans, audits, and scrutinizes IDE and Browser Extensions across VS Code, Chrome, Edge, and Open-VSX."""
+"""Marketplace Extension Security Checker & Automated Fix Engine - Scans, audits, quarantines, and fixes high-risk IDE and Browser Extensions across VS Code, Chrome, Edge, and Open-VSX."""
 
 import os
 import sys
@@ -44,6 +44,85 @@ class ExtensionInfo:
     strengths: List[str] = field(default_factory=list)
 
 
+class ExtensionFixEngine:
+    """Quarantines, disables, or uninstalls high-risk and critical-risk extensions."""
+
+    def __init__(self, checker: 'MarketplaceChecker'):
+        self.checker = checker
+        self.quarantine_dir = os.path.join(checker.user_profile, ".extension_quarantine")
+
+    def ensure_quarantine_dir(self) -> str:
+        if not os.path.exists(self.quarantine_dir):
+            os.makedirs(self.quarantine_dir, exist_ok=True)
+        return self.quarantine_dir
+
+    def fix_vscode_extension(self, ext: ExtensionInfo) -> Tuple[bool, str]:
+        """Uninstall or quarantine a VS Code extension."""
+        if shutil.which("code"):
+            try:
+                res = subprocess.run(["code", "--uninstall-extension", ext.id], capture_output=True, text=True, timeout=10)
+                if res.returncode == 0:
+                    return (True, f"Uninstalled VS Code extension '{ext.name}' via code CLI")
+            except Exception:
+                pass
+
+        if ext.path and os.path.exists(ext.path):
+            try:
+                q_dir = self.ensure_quarantine_dir()
+                dest = os.path.join(q_dir, os.path.basename(ext.path))
+                if os.path.exists(dest):
+                    shutil.rmtree(dest, ignore_errors=True)
+                shutil.move(ext.path, dest)
+                return (True, f"Quarantined VS Code extension '{ext.name}' to {dest}")
+            except Exception as e:
+                return (False, f"Failed to quarantine '{ext.name}': {e}")
+        return (False, f"Could not find extension directory for '{ext.name}'")
+
+    def fix_browser_extension(self, ext: ExtensionInfo) -> Tuple[bool, str]:
+        """Quarantine a Chrome or Edge browser extension directory."""
+        if ext.path and os.path.exists(ext.path):
+            try:
+                ext_id_dir = os.path.dirname(ext.path)
+                q_dir = self.ensure_quarantine_dir()
+                folder_name = f"{ext.extension_type.replace(' ', '_')}_{ext.id}"
+                dest = os.path.join(q_dir, folder_name)
+                if os.path.exists(dest):
+                    shutil.rmtree(dest, ignore_errors=True)
+
+                target_dir = ext_id_dir if os.path.exists(ext_id_dir) else ext.path
+                if os.path.exists(target_dir):
+                    shutil.move(target_dir, dest)
+                    return (True, f"Quarantined {ext.extension_type} '{ext.name}' (ID: {ext.id}) to {dest}")
+            except Exception as e:
+                return (False, f"Failed to quarantine '{ext.name}': {e}")
+        return (False, f"Could not find extension folder for '{ext.name}'")
+
+    def run_automated_fix(self, target_extensions: List[ExtensionInfo]) -> None:
+        """Run fix for all specified high-risk and critical-risk extensions."""
+        print("\n" + "=" * 70)
+        print("🛠️  AUTOMATED EXTENSION FIX & QUARANTINE ENGINE".center(70))
+        print("=" * 70 + "\n")
+
+        success_count = 0
+        for ext in target_extensions:
+            print(f"🔧 Remediation for [{ext.extension_type}] '{ext.name}' (Health Score: {ext.risk_score}/100)...")
+            if "VS Code" in ext.extension_type:
+                ok, msg = self.fix_vscode_extension(ext)
+            else:
+                ok, msg = self.fix_browser_extension(ext)
+
+            icon = "✅" if ok else "❌"
+            print(f"   {icon} {msg}")
+            if ok:
+                success_count += 1
+            print()
+
+        print("=" * 70)
+        print(f"🎉 Successfully quarantined/remediated {success_count}/{len(target_extensions)} extensions!")
+        print(f"📁 Quarantined extensions backed up safely in: {self.quarantine_dir}")
+        print("=" * 70 + "\n")
+
+
 class MarketplaceChecker:
     """Scans local extension directories for VS Code, Chrome, and Edge, auditing security health scores."""
 
@@ -71,6 +150,7 @@ class MarketplaceChecker:
         self.user_profile = os.path.expanduser("~")
         self.local_app_data = os.environ.get("LOCALAPPDATA", "")
         self.app_data = os.environ.get("APPDATA", "")
+        self.fix_engine = ExtensionFixEngine(self)
 
     def scan_vscode_extensions(self) -> List[ExtensionInfo]:
         """Scan installed VS Code extensions from ~/.vscode/extensions."""
@@ -268,7 +348,7 @@ class MarketplaceChecker:
         edge_count = sum(1 for e in extensions if "Edge" in e.extension_type)
         mv2_count = sum(1 for e in extensions if e.manifest_version == 2)
         critical_count = sum(1 for e in extensions if e.risk_level == "CRITICAL RISK")
-        medium_count = sum(1 for e in extensions if e.risk_level in ("MEDIUM RISK", "HIGH RISK"))
+        medium_count = sum(1 for e in extensions if e.risk_level == "MEDIUM RISK")
 
         print(f"📊 SUMMARY STATISTICS:")
         print(f"   • Total Extensions Scanned:  {total}")
@@ -276,7 +356,8 @@ class MarketplaceChecker:
         print(f"   • Chrome Extensions:        {chrome_count}")
         print(f"   • Edge Extensions:          {edge_count}")
         print(f"   • Deprecated Manifest V2:   {mv2_count}")
-        print(f"   • High / Critical Risks:    {critical_count}")
+        print(f"   • Critical Risk Extensions:  {critical_count}")
+        print(f"   • Medium Risk Extensions:    {medium_count}")
         print("-" * 70 + "\n")
 
         for risk in ["CRITICAL RISK", "MEDIUM RISK", "LOW RISK", "SECURE"]:
@@ -318,17 +399,45 @@ class MarketplaceChecker:
         except Exception as e:
             print(f"❌ Failed to export CSV: {e}")
 
+    def run(self, auto_fix: bool = False, fix_critical_only: bool = False) -> None:
+        """Run extension audit, print report, and execute automated quarantine/fix if requested."""
+        extensions = self.scan_all()
+        self.print_summary_report(extensions)
+
+        risky_exts = [e for e in extensions if e.risk_level in ("CRITICAL RISK", "MEDIUM RISK")]
+        if fix_critical_only:
+            risky_exts = [e for e in extensions if e.risk_level == "CRITICAL RISK"]
+
+        if risky_exts:
+            do_fix = auto_fix
+            if not do_fix and sys.stdin.isatty():
+                try:
+                    answer = input(f"\n🛠️  Apply automated fix & quarantine for {len(risky_exts)} High/Critical Risk extension(s)? (Y/n): ").strip().lower()
+                    if answer in ('', 'y', 'yes'):
+                        do_fix = True
+                except (KeyboardInterrupt, EOFError):
+                    pass
+
+            if do_fix:
+                self.fix_engine.run_automated_fix(risky_exts)
+                # Re-audit extensions after quarantine
+                print("📊 RE-AUDITING EXTENSION HEALTH AFTER AUTOMATED REMEDIATION:")
+                updated_extensions = self.scan_all()
+                self.print_summary_report(updated_extensions)
+
 
 def main():
     parser = argparse.ArgumentParser(description="Marketplace Extension Security & Health Checker")
+    parser.add_argument("--fix", "--auto-fix", action="store_true", help="Automatically quarantine high-risk and critical-risk extensions")
+    parser.add_argument("--fix-critical", action="store_true", help="Automatically quarantine CRITICAL risk extensions only")
     parser.add_argument("--csv", help="Export audit report to specified CSV file path")
     args = parser.parse_args()
 
     checker = MarketplaceChecker()
-    extensions = checker.scan_all()
-    checker.print_summary_report(extensions)
+    checker.run(auto_fix=(args.fix or args.fix_critical), fix_critical_only=args.fix_critical)
 
     if args.csv:
+        extensions = checker.scan_all()
         checker.export_csv(extensions, args.csv)
 
 
